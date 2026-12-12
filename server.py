@@ -301,9 +301,27 @@ if __name__ == "__main__":
 NHL      = "https://api-web.nhle.com/v1"
 NHL_STATS= "https://api.nhle.com/stats/rest/en"
 
-NHL_SEASON_2526 = 20252026   # 2025-26 season
-NHL_SEASON_2627 = 20262027   # 2026-27 season
-NHL_SEASON_2425 = 20242025   # 2024-25 fallback
+from datetime import date as _date
+
+def _get_nhl_season_ids():
+    today = _date.today()
+    y = today.year
+    if today.month >= 10:
+        current = y * 10000 + (y + 1)
+        prior   = (y - 1) * 10000 + y
+    else:
+        current = (y - 1) * 10000 + y
+        prior   = (y - 2) * 10000 + (y - 1)
+    return current, prior
+
+def _get_nfl_season():
+    today = _date.today()
+    return today.year if today.month >= 9 else today.year - 1
+
+NHL_SEASON_2526, NHL_SEASON_2425 = _get_nhl_season_ids()
+NHL_SEASON_2627 = NHL_SEASON_2526
+NFL_SEASON_2025 = _get_nfl_season()
+NFL_SEASON_2026 = NFL_SEASON_2025
 
 NHL_TEAMS = {
     "ANA":"Anaheim Ducks","ARI":"Utah Hockey Club","BOS":"Boston Bruins",
@@ -378,7 +396,7 @@ def search_nhl_player(name):
                 except Exception: pass
             return found
 
-        for season_id in [20252026, 20242025]:
+        for season_id in [NHL_SEASON_2526, NHL_SEASON_2425]:
             if results: break
             for last in last_variants:
                 if results: break
@@ -650,8 +668,6 @@ def nhl_teams():
 NFL_BASE = "https://site.api.espn.com/apis/site/v2/sports/football/nfl"
 NFL_CDN  = "https://site.web.api.espn.com/apis/common/v3/sports/football/nfl"
 
-NFL_SEASON_2025 = 2025
-NFL_SEASON_2026 = 2026
 
 NFL_TEAMS_MAP = {
     "ARI":"Arizona Cardinals","ATL":"Atlanta Falcons","BAL":"Baltimore Ravens",
@@ -791,74 +807,157 @@ def claude_stats(prompt):
     return json.loads(txt)
 
 
+# ── NFL data: nflverse weekly player stats (real, current-season) ──
+import csv, io, threading
+_NFLV = "https://github.com/nflverse/nflverse-data/releases/download/stats_player/stats_player_week_{y}.csv"
+_NFL_CACHE = {}
+_NFL_LOCK = threading.Lock()
+_NFL_KEEP = ["player_id","player_display_name","position","season","week","team","opponent_team",
+             "carries","rushing_yards","rushing_tds","targets","receptions","receiving_yards",
+             "receiving_tds","passing_yards","fg_made","pat_made"]
+
+def _nfl_rows(year):
+    """Regular-season rows for a season (cached 3h). Returns [] if not published."""
+    with _NFL_LOCK:
+        hit = _NFL_CACHE.get(year)
+        if hit and time.time() - hit[0] < 10800:
+            return hit[1]
+    try:
+        r = requests.get(_NFLV.format(y=year), timeout=40)
+        if r.status_code != 200:
+            rows = []
+        else:
+            rows = []
+            for x in csv.DictReader(io.StringIO(r.text)):
+                if x.get("season_type") != "REG": continue
+                rows.append({k: x.get(k, "") for k in _NFL_KEEP})
+    except Exception:
+        rows = []
+    with _NFL_LOCK:
+        _NFL_CACHE[year] = (time.time(), rows)
+    return rows
+
+def _nfl_years():
+    """(current, prior) seasons that actually have data."""
+    cur = _get_nfl_season()
+    if not _nfl_rows(cur):
+        cur -= 1
+    return cur, cur - 1
+
+def _f(v):
+    try: return float(v)
+    except Exception: return 0.0
+
+def _nfl_player_season(rows, pid):
+    mine = [r for r in rows if r["player_id"] == pid]
+    gp = len({r["week"] for r in mine if (_f(r["carries"]) + _f(r["targets"])) > 0})
+    if not mine or gp == 0: return None
+    s = lambda k: sum(_f(r[k]) for r in mine)
+    return {"gp": gp, "rush_td": s("rushing_tds"), "rec_td": s("receiving_tds"),
+            "tgt": s("targets"), "rec": s("receptions"), "rec_yds": s("receiving_yards"),
+            "att": s("carries"), "rush_yds": s("rushing_yards"), "pos": mine[-1]["position"]}
+
 @app.route("/nfl/search")
 def nfl_search():
-    name = request.args.get("name","").strip()
+    name = request.args.get("name","").strip().lower()
     if not name:
         return jsonify({"error": "name required"}), 400
-    ck = f"nfl_search:{name.lower()}"
-    cached = cget(ck)
-    if cached: return jsonify({"results": cached})
     try:
-        d = claude_stats(
-            f'NFL player search for "{name}". Return JSON: {{"results": ['
-            f'{{"id": "espn_id_string", "name": "Full Name", "position": "WR/RB/TE", "team": "ABBR"}}]}}. '
-            f'Return up to 3 matching active or recently active NFL skill position players (RB/WR/TE). '
-            f'Use realistic ESPN player IDs. If only one match exists return just that one.'
-        )
-        results = d.get("results", [])
-        cset(ck, results)
-        return jsonify({"results": results})
+        cur, prior = _nfl_years()
+        toks = name.split()
+        best = {}
+        for yr in (cur, prior):
+            for r in _nfl_rows(yr):
+                if r["position"] not in ("RB","WR","TE","FB"): continue
+                n = r["player_display_name"].lower()
+                if all(t in n for t in toks):
+                    e = best.setdefault(r["player_id"], {"id": r["player_id"], "name": r["player_display_name"],
+                                                         "position": r["position"], "team": r["team"], "n": 0, "yr": yr})
+                    if yr == cur or e["yr"] != cur:
+                        e["team"] = r["team"]; e["yr"] = max(e["yr"], yr)
+                    e["n"] += _f(r["carries"]) + _f(r["targets"])
+        res = sorted(best.values(), key=lambda e: -e["n"])[:3]
+        if not res:
+            return jsonify({"error": f"No RB/WR/TE found for '{name}'"}), 404
+        return jsonify({"results": [{k: e[k] for k in ("id","name","position","team")} for e in res]})
     except Exception as e:
         return jsonify({"error": str(e)}), 404
 
-
 @app.route("/nfl/player/<player_id>")
 def nfl_player(player_id):
-    name = request.args.get("name", player_id)
-    ck = f"nfl_player_ai:{name.lower()}"
+    ck = f"nfl_player_nv:{player_id}"
     cached = cget(ck)
     if cached: return jsonify(cached)
     try:
-        d = claude_stats(
-            f'Return a weighted blend of 2024 and 2025 NFL regular season stats for "{name}" '
-            f'(60% weight on 2025, 40% weight on 2024). '
-            f'These must be real blended stats for this specific player. '
-            f'JSON keys: GP(int, use 2025 GP), pos(str WR/RB/TE), TD(int 2025 touchdowns), '
-            f'rec_TD(int receiving TDs 2025), rush_TD(int rushing TDs 2025), '
-            f'TDPG(float blended TDs per game), TGT(int targets 2025), TGT_PG(float blended targets/game), '
-            f'REC(int receptions 2025), REC_YDS(float 2025 receiving yards), REC_YPG(float blended rec yds/game), '
-            f'RUSH_ATT(int 2025 rush attempts), RUSH_YDS(float 2025 rush yards), RUSH_YPG(float blended rush yds/game), '
-            f'ATT_PG(float blended rush attempts/game), '
-            f'RZ_LOOKS(int 2025 red zone looks), RZ_PG(float blended red zone looks/game), '
-            f'seasons(str "2024+2025"), small_sample(bool false), season_used(int 2025).'
-        )
+        cur, prior = _nfl_years()
+        s1 = _nfl_player_season(_nfl_rows(cur), player_id)
+        s2 = _nfl_player_season(_nfl_rows(prior), player_id)
+        if not s1 and not s2:
+            raise ValueError("No NFL stats found for that player")
+        def rate(s, k): return s[k] / s["gp"] if s else 0.0
+        def blend(k):
+            if s1 and s2: return rate(s1,k)*0.6 + rate(s2,k)*0.4
+            return rate(s1 or s2, k)
+        main = s1 or s2
+        pos = main["pos"]
+        tdpg = blend("rush_td") + blend("rec_td")
+        att_pg, tgt_pg = blend("att"), blend("tgt")
+        # Red-zone looks aren't in the public feed; estimate from carries/targets
+        rz_pg = att_pg*0.09 + tgt_pg*0.08 if pos in ("RB","FB") else tgt_pg*0.09
+        d = {"GP": main["gp"], "pos": pos,
+             "TD": int(main["rush_td"]+main["rec_td"]), "rec_TD": int(main["rec_td"]), "rush_TD": int(main["rush_td"]),
+             "TDPG": round(tdpg,3), "TGT": int(main["tgt"]), "TGT_PG": round(tgt_pg,2),
+             "REC": int(main["rec"]), "REC_YDS": main["rec_yds"], "REC_YPG": round(blend("rec_yds"),1),
+             "RUSH_ATT": int(main["att"]), "RUSH_YDS": main["rush_yds"], "RUSH_YPG": round(blend("rush_yds"),1),
+             "ATT_PG": round(att_pg,2), "RZ_LOOKS": 0, "RZ_PG": round(rz_pg,2),
+             "seasons": f"{prior}+{cur}" if (s1 and s2) else str(cur if s1 else prior),
+             "small_sample": main["gp"] < 3, "season_used": cur if s1 else prior}
         cset(ck, d)
         return jsonify(d)
     except Exception as e:
         return jsonify({"error": str(e)}), 404
 
-
 @app.route("/nfl/defense/<team>")
 def nfl_defense(team):
     team = team.upper()
-    ck = f"nfl_def_ai:{team}"
+    ck = f"nfl_def_nv:{team}"
     cached = cget(ck)
     if cached: return jsonify(cached)
     try:
-        team_name = NFL_TEAMS_MAP.get(team, team)
-        d = claude_stats(
-            f'Return the actual 2025 NFL regular season defensive stats specifically for the {team_name} ({team}). '
-            f'These must be real stats unique to this team, not league averages. '
-            f'Context: elite defenses like PHI, DEN, LAC allow ~17-20 pts/g, '
-            f'weak defenses like CAR, JAX, TEN allow ~27-31 pts/g, average teams ~22-25 pts/g. '
-            f'JSON keys: GP(int 17), TD_allowed(int total TDs allowed in 2025 season), '
-            f'TDPG(float TDs allowed per game in 2025), '
-            f'PTS_pg(float points allowed per game in 2025 for {team_name}), '
-            f'YDS_pg(float yards allowed per game in 2025 for {team_name}), '
-            f'live(bool false), season(int 2025). '
-            f'Return only real 2025 NFL stats for {team_name}.'
-        )
+        cur, prior = _nfl_years()
+        def agg(yr):
+            rows = _nfl_rows(yr)
+            per = {}   # team -> {weeks:set, td, yds, pts}
+            for r in rows:
+                t = r["opponent_team"]          # stats earned AGAINST t
+                if not t: continue
+                a = per.setdefault(t, {"wk": set(), "td": 0.0, "yds": 0.0, "pts": 0.0})
+                a["wk"].add(r["week"])
+                td = _f(r["rushing_tds"]) + _f(r["receiving_tds"])
+                a["td"] += td
+                a["yds"] += _f(r["passing_yards"]) + _f(r["rushing_yards"])
+                a["pts"] += td*6 + _f(r["pat_made"]) + _f(r["fg_made"])*3
+            return per
+        a1, a2 = agg(cur), agg(prior)
+        def pg(per, t, k):
+            a = per.get(t)
+            return a[k]/len(a["wk"]) if a and a["wk"] else None
+        def lg(per, k):
+            v = [x[k]/len(x["wk"]) for x in per.values() if x["wk"]]
+            return sum(v)/len(v) if v else None
+        out = {}
+        for k in ("td","yds","pts"):
+            c, p = pg(a1, team, k), pg(a2, team, k)
+            if c is None and p is None: raise ValueError(f"No defensive data for {team}")
+            val = c if p is None else (p if c is None else c*0.6 + p*0.4)
+            if k == "td":   # rescale so the league average equals the model's 2.20 baseline
+                lc, lp = lg(a1,k), lg(a2,k)
+                lgv = lc if lp is None else (lp if lc is None else lc*0.6 + lp*0.4)
+                val = val / lgv * 2.20
+            out[k] = val
+        d = {"GP": len(a1.get(team,{}).get("wk",[])) or 17, "TD_allowed": 0,
+             "TDPG": round(out["td"],2), "PTS_pg": round(out["pts"],1), "YDS_pg": round(out["yds"],0),
+             "live": True, "season": cur}
         cset(ck, d)
         return jsonify(d)
     except Exception as e:
