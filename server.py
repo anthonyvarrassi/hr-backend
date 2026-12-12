@@ -304,21 +304,21 @@ NHL_STATS= "https://api.nhle.com/stats/rest/en"
 from datetime import date as _date
 
 def _get_nhl_season_ids():
+    """Returns (current, prior, prior2) NHL season ids. New season starts in October."""
     today = _date.today()
-    y = today.year
-    if today.month >= 10:
-        current = y * 10000 + (y + 1)
-        prior   = (y - 1) * 10000 + y
-    else:
-        current = (y - 1) * 10000 + y
-        prior   = (y - 2) * 10000 + (y - 1)
-    return current, prior
+    y = today.year if today.month >= 10 else today.year - 1
+    mk = lambda start: start * 10000 + (start + 1)
+    return mk(y), mk(y - 1), mk(y - 2)
+
+def _nhl_label(sid):
+    sid = int(sid)
+    return f"{sid // 10000}-{str(sid % 10000)[2:]}"
 
 def _get_nfl_season():
     today = _date.today()
     return today.year if today.month >= 9 else today.year - 1
 
-NHL_SEASON_2526, NHL_SEASON_2425 = _get_nhl_season_ids()
+NHL_SEASON_2526, NHL_SEASON_2425, NHL_SEASON_2324 = _get_nhl_season_ids()
 NHL_SEASON_2627 = NHL_SEASON_2526
 NFL_SEASON_2025 = _get_nfl_season()
 NFL_SEASON_2026 = NFL_SEASON_2025
@@ -396,7 +396,7 @@ def search_nhl_player(name):
                 except Exception: pass
             return found
 
-        for season_id in [NHL_SEASON_2526, NHL_SEASON_2425]:
+        for season_id in [NHL_SEASON_2526, NHL_SEASON_2425, NHL_SEASON_2324]:
             if results: break
             for last in last_variants:
                 if results: break
@@ -420,76 +420,61 @@ def search_nhl_player(name):
         raise ValueError(f"NHL player search failed: {e}")
 
 
+NHL_W = [0.50, 0.30, 0.20]   # newest season first
+
+def _nhl_blend(seasons, keys):
+    """seasons: list of dicts (newest first, None if missing). Weighted per-game blend."""
+    have = [(w, x) for w, x in zip(NHL_W, seasons) if x]
+    tot = sum(w for w, _ in have)
+    main = have[0][1]
+    out = {}
+    for k in keys:
+        out[k] = sum(w/tot * (x[k]/x["gp"]) for w, x in have) * main["gp"]
+    return out
+
 def get_skater_stats(pid, season=None):
-    """Pull skater stats from NHL Stats API — blends 2024-25 and 2025-26."""
-    ck = f"nhl_skater_blend:{pid}"
+    """Skater stats from the NHL Stats API: current season + two prior seasons, weighted 50/30/20."""
+    ck = f"nhl_skater_blend3:{pid}:{NHL_SEASON_2526}"
     cached = cget(ck)
     if cached: return cached
+    ids = [NHL_SEASON_2526, NHL_SEASON_2425, NHL_SEASON_2324]
 
     def fetch_season(sid):
         try:
             data = nhl_get("https://api.nhle.com/stats/rest/en/skater/summary", {
                 "limit": 1, "start": 0,
-                "cayenneExp": f"playerId={pid} and seasonId={sid} and gameTypeId=2"
-            })
+                "cayenneExp": f"playerId={pid} and seasonId={sid} and gameTypeId=2"})
             rows = data.get("data", [])
             if not rows: return None
             s = rows[0]
             gp = int(s.get("gamesPlayed", 0))
             if gp == 0: return None
-            goals  = int(s.get("goals", 0))
-            assists= int(s.get("assists", 0))
-            shots  = int(s.get("shots", 0))
-            ppg    = int(s.get("ppGoals", 0))
-            ppp    = int(s.get("ppPoints", 0))
-            toi    = s.get("timeOnIcePerGame", "0:00")
-            plus_m = int(s.get("plusMinus", 0))
-            return {"gp":gp,"goals":goals,"assists":assists,"shots":shots,
-                    "ppg":ppg,"ppp":ppp,"toi":toi,"plus_m":plus_m}
+            return {"gp": gp, "goals": int(s.get("goals", 0)), "assists": int(s.get("assists", 0)),
+                    "shots": int(s.get("shots", 0)), "ppg": int(s.get("ppGoals", 0)),
+                    "ppp": int(s.get("ppPoints", 0)), "toi": s.get("timeOnIcePerGame", "0:00"),
+                    "plus_m": int(s.get("plusMinus", 0))}
         except Exception:
             return None
 
-    s1 = fetch_season(NHL_SEASON_2526)  # 2025-26 (current)
-    s2 = fetch_season(NHL_SEASON_2425)  # 2024-25 (prior)
-
-    if not s1 and not s2:
+    ss = [fetch_season(i) for i in ids]
+    if not any(ss):
         raise ValueError(f"No NHL skater stats found for player {pid}")
-
-    # Blend: 60% current season, 40% prior season
-    # If only one season available, use it fully
-    if s1 and s2:
-        w1, w2 = 0.60, 0.40
-        gp      = s1["gp"]
-        goals   = round(s1["goals"]*w1 + s2["goals"]/s2["gp"]*s1["gp"]*w2)
-        assists = round(s1["assists"]*w1 + s2["assists"]/s2["gp"]*s1["gp"]*w2)
-        shots   = round(s1["shots"]*w1 + s2["shots"]/s2["gp"]*s1["gp"]*w2)
-        ppg     = round(s1["ppg"]*w1 + s2["ppg"]/s2["gp"]*s1["gp"]*w2)
-        ppp     = round(s1["ppp"]*w1 + s2["ppp"]/s2["gp"]*s1["gp"]*w2)
-        toi     = s1["toi"]
-        plus_m  = round(s1["plus_m"]*w1 + s2["plus_m"]*w2)
-        seasons = "2024-25 + 2025-26"
-    elif s1:
-        gp,goals,assists,shots,ppg,ppp,toi,plus_m = (
-            s1["gp"],s1["goals"],s1["assists"],s1["shots"],
-            s1["ppg"],s1["ppp"],s1["toi"],s1["plus_m"])
-        seasons = "2025-26"
-    else:
-        gp,goals,assists,shots,ppg,ppp,toi,plus_m = (
-            s2["gp"],s2["goals"],s2["assists"],s2["shots"],
-            s2["ppg"],s2["ppp"],s2["toi"],s2["plus_m"])
-        seasons = "2024-25"
-
+    main = next(x for x in ss if x)
+    b = _nhl_blend(ss, ["goals","assists","shots","ppg","ppp","plus_m"])
+    gp = main["gp"]
+    goals, assists, shots = round(b["goals"]), round(b["assists"]), round(b["shots"])
+    ppg, ppp = round(b["ppg"]), round(b["ppp"])
+    used = [_nhl_label(i) for i, x in zip(ids, ss) if x][::-1]
     result = {
-        "GP": gp, "G": goals, "A": assists, "PTS": goals+assists,
-        "S": shots,
+        "GP": gp, "G": goals, "A": assists, "PTS": goals+assists, "S": shots,
         "S_pct": round(goals/shots*100,1) if shots>0 else 0,
         "PPG": ppg, "PPP": ppp,
-        "GPG": round(goals/gp,4) if gp>0 else 0,
-        "SPG": round(shots/gp,2) if gp>0 else 0,
-        "PPGPG": round(ppg/gp,3) if gp>0 else 0,
-        "TOI": toi, "plusMinus": plus_m,
+        "GPG": round(b["goals"]/gp,4) if gp>0 else 0,
+        "SPG": round(b["shots"]/gp,2) if gp>0 else 0,
+        "PPGPG": round(b["ppg"]/gp,3) if gp>0 else 0,
+        "TOI": main["toi"], "plusMinus": round(b["plus_m"]),
         "small_sample": gp < 10,
-        "seasons": seasons,
+        "seasons": " + ".join(used),
         "season_used": NHL_SEASON_2526,
     }
     cset(ck, result)
@@ -497,64 +482,48 @@ def get_skater_stats(pid, season=None):
 
 
 def get_goalie_stats(pid, season=None):
-    """Pull goalie stats from NHL Stats API — blends 2024-25 and 2025-26."""
-    ck = f"nhl_goalie_blend:{pid}"
+    """Goalie stats from the NHL Stats API: current season + two prior seasons, weighted 50/30/20."""
+    ck = f"nhl_goalie_blend3:{pid}:{NHL_SEASON_2526}"
     cached = cget(ck)
     if cached: return cached
+    ids = [NHL_SEASON_2526, NHL_SEASON_2425, NHL_SEASON_2324]
 
     def fetch_goalie_season(sid):
         try:
             data = nhl_get("https://api.nhle.com/stats/rest/en/goalie/summary", {
                 "limit": 1, "start": 0,
-                "cayenneExp": f"playerId={pid} and seasonId={sid} and gameTypeId=2"
-            })
+                "cayenneExp": f"playerId={pid} and seasonId={sid} and gameTypeId=2"})
             rows = data.get("data", [])
             if not rows: return None
-            s  = rows[0]
+            s = rows[0]
             gp = int(s.get("gamesPlayed", 0))
             if gp == 0: return None
-            return {
-                "gp":   gp,
-                "wins": int(s.get("wins", 0)),
-                "gaa":  round(float(s.get("goalsAgainstAverage", 0) or 0), 2),
-                "sv":   round(float(s.get("savePct", 0) or 0), 3),
-                "sa":   int(s.get("shotsAgainst", 0)),
-                "ga":   int(s.get("goalsAgainst", 0)),
-                "so":   int(s.get("shutouts", 0)),
-            }
+            return {"gp": gp, "wins": int(s.get("wins", 0)),
+                    "gaa": float(s.get("goalsAgainstAverage", 0) or 0),
+                    "sv": float(s.get("savePct", 0) or 0),
+                    "sa": int(s.get("shotsAgainst", 0)), "ga": int(s.get("goalsAgainst", 0)),
+                    "so": int(s.get("shutouts", 0))}
         except Exception:
             return None
 
-    s1 = fetch_goalie_season(NHL_SEASON_2526)
-    s2 = fetch_goalie_season(NHL_SEASON_2425)
-
-    if not s1 and not s2:
+    ss = [fetch_goalie_season(i) for i in ids]
+    if not any(ss):
         raise ValueError(f"No NHL goalie stats found for player {pid}")
-
-    if s1 and s2:
-        # Weighted average: 60% current, 40% prior
-        w1, w2 = 0.60, 0.40
-        gp   = s1["gp"]
-        gaa  = round(s1["gaa"]*w1 + s2["gaa"]*w2, 2)
-        sv   = round(s1["sv"]*w1  + s2["sv"]*w2,  3)
-        sa   = round(s1["sa"]*w1  + s2["sa"]/s2["gp"]*s1["gp"]*w2)
-        ga   = round(s1["ga"]*w1  + s2["ga"]/s2["gp"]*s1["gp"]*w2)
-        wins = s1["wins"]
-        so   = s1["so"]
-        seasons = "2024-25 + 2025-26"
-    elif s1:
-        gp,wins,gaa,sv,sa,ga,so = s1["gp"],s1["wins"],s1["gaa"],s1["sv"],s1["sa"],s1["ga"],s1["so"]
-        seasons = "2025-26"
-    else:
-        gp,wins,gaa,sv,sa,ga,so = s2["gp"],s2["wins"],s2["gaa"],s2["sv"],s2["sa"],s2["ga"],s2["so"]
-        seasons = "2024-25"
-
+    main = next(x for x in ss if x)
+    have = [(w, x) for w, x in zip(NHL_W, ss) if x]
+    tot = sum(w for w, _ in have)
+    gaa = round(sum(w/tot*x["gaa"] for w, x in have), 2)
+    sv  = round(sum(w/tot*x["sv"]  for w, x in have), 3)
+    b = _nhl_blend(ss, ["sa","ga"])
+    gp = main["gp"]
+    sa, ga = round(b["sa"]), round(b["ga"])
+    used = [_nhl_label(i) for i, x in zip(ids, ss) if x][::-1]
     result = {
-        "GP": gp, "W": wins, "GAA": gaa, "SV_PCT": sv,
-        "SA": sa, "GA": ga, "SO": so,
+        "GP": gp, "W": main["wins"], "GAA": gaa, "SV_PCT": sv,
+        "SA": sa, "GA": ga, "SO": main["so"],
         "SAPG": round(sa/gp,1) if gp>0 else 0,
         "small_sample": gp < 5,
-        "seasons": seasons,
+        "seasons": " + ".join(used),
     }
     cset(ck, result)
     return result
@@ -601,14 +570,14 @@ def get_team_defense(team_abbr, season=None):
         }
         team_name = nhl_teams_full.get(team_abbr, team_abbr)
         d = claude_stats(
-            f'Return the actual 2024-25 NHL season goals against stats for the {team_name} ({team_abbr}). '
+            f'Return the actual {_nhl_label(NHL_SEASON_2526)} NHL season goals against stats for the {team_name} ({team_abbr}). '
             f'These must be real stats unique to this team, not league averages. '
             f'Context: elite defenses (FLA, CAR, DAL) allow ~2.5-2.7 goals/game, '
             f'average teams allow ~2.8-3.1 goals/game, poor defenses (SJS, ANA, CHI) allow ~3.3-3.8 goals/game. '
             f'JSON keys: GP(int 82), GA(int total goals against), '
             f'GAPG(float goals against per game for {team_name} specifically), '
             f'GF(int total goals for), live(bool false). '
-            f'Return only real 2024-25 stats for {team_name}.'
+            f'Return only real {_nhl_label(NHL_SEASON_2526)} stats for {team_name}.'
         )
         cset(ck, d)
         return d
@@ -838,11 +807,13 @@ def _nfl_rows(year):
     return rows
 
 def _nfl_years():
-    """(current, prior) seasons that actually have data."""
+    """(current, prior, prior2) seasons; current falls back a year if not yet published."""
     cur = _get_nfl_season()
     if not _nfl_rows(cur):
         cur -= 1
-    return cur, cur - 1
+    return cur, cur - 1, cur - 2
+
+NFL_W = [0.50, 0.30, 0.20]   # newest season first
 
 def _f(v):
     try: return float(v)
@@ -863,10 +834,10 @@ def nfl_search():
     if not name:
         return jsonify({"error": "name required"}), 400
     try:
-        cur, prior = _nfl_years()
+        cur, prior, prior2 = _nfl_years()
         toks = name.split()
         best = {}
-        for yr in (cur, prior):
+        for yr in (cur, prior, prior2):
             for r in _nfl_rows(yr):
                 if r["position"] not in ("RB","WR","TE","FB"): continue
                 n = r["player_display_name"].lower()
@@ -885,33 +856,33 @@ def nfl_search():
 
 @app.route("/nfl/player/<player_id>")
 def nfl_player(player_id):
-    ck = f"nfl_player_nv:{player_id}"
+    ck = f"nfl_player_nv3:{player_id}"
     cached = cget(ck)
     if cached: return jsonify(cached)
     try:
-        cur, prior = _nfl_years()
-        s1 = _nfl_player_season(_nfl_rows(cur), player_id)
-        s2 = _nfl_player_season(_nfl_rows(prior), player_id)
-        if not s1 and not s2:
+        yrs = _nfl_years()
+        ss = [_nfl_player_season(_nfl_rows(y), player_id) for y in yrs]
+        if not any(ss):
             raise ValueError("No NFL stats found for that player")
-        def rate(s, k): return s[k] / s["gp"] if s else 0.0
-        def blend(k):
-            if s1 and s2: return rate(s1,k)*0.6 + rate(s2,k)*0.4
-            return rate(s1 or s2, k)
-        main = s1 or s2
+        have = [(w, x) for w, x in zip(NFL_W, ss) if x]
+        tot = sum(w for w, _ in have)
+        main = have[0][1]
+        def blend(k): return sum(w/tot * x[k]/x["gp"] for w, x in have)
         pos = main["pos"]
         tdpg = blend("rush_td") + blend("rec_td")
         att_pg, tgt_pg = blend("att"), blend("tgt")
         # Red-zone looks aren't in the public feed; estimate from carries/targets
         rz_pg = att_pg*0.09 + tgt_pg*0.08 if pos in ("RB","FB") else tgt_pg*0.09
+        used = [str(y) for y, x in zip(yrs, ss) if x][::-1]
+        newest = next(y for y, x in zip(yrs, ss) if x)
         d = {"GP": main["gp"], "pos": pos,
              "TD": int(main["rush_td"]+main["rec_td"]), "rec_TD": int(main["rec_td"]), "rush_TD": int(main["rush_td"]),
              "TDPG": round(tdpg,3), "TGT": int(main["tgt"]), "TGT_PG": round(tgt_pg,2),
              "REC": int(main["rec"]), "REC_YDS": main["rec_yds"], "REC_YPG": round(blend("rec_yds"),1),
              "RUSH_ATT": int(main["att"]), "RUSH_YDS": main["rush_yds"], "RUSH_YPG": round(blend("rush_yds"),1),
              "ATT_PG": round(att_pg,2), "RZ_LOOKS": 0, "RZ_PG": round(rz_pg,2),
-             "seasons": f"{prior}+{cur}" if (s1 and s2) else str(cur if s1 else prior),
-             "small_sample": main["gp"] < 3, "season_used": cur if s1 else prior}
+             "seasons": " + ".join(used),
+             "small_sample": main["gp"] < 3, "season_used": newest}
         cset(ck, d)
         return jsonify(d)
     except Exception as e:
@@ -920,16 +891,15 @@ def nfl_player(player_id):
 @app.route("/nfl/defense/<team>")
 def nfl_defense(team):
     team = team.upper()
-    ck = f"nfl_def_nv:{team}"
+    ck = f"nfl_def_nv3:{team}"
     cached = cget(ck)
     if cached: return jsonify(cached)
     try:
-        cur, prior = _nfl_years()
+        yrs = _nfl_years()
         def agg(yr):
-            rows = _nfl_rows(yr)
-            per = {}   # team -> {weeks:set, td, yds, pts}
-            for r in rows:
-                t = r["opponent_team"]          # stats earned AGAINST t
+            per = {}   # team -> weeks, td, yds, pts earned AGAINST that team
+            for r in _nfl_rows(yr):
+                t = r["opponent_team"]
                 if not t: continue
                 a = per.setdefault(t, {"wk": set(), "td": 0.0, "yds": 0.0, "pts": 0.0})
                 a["wk"].add(r["week"])
@@ -938,26 +908,30 @@ def nfl_defense(team):
                 a["yds"] += _f(r["passing_yards"]) + _f(r["rushing_yards"])
                 a["pts"] += td*6 + _f(r["pat_made"]) + _f(r["fg_made"])*3
             return per
-        a1, a2 = agg(cur), agg(prior)
+        aggs = [agg(y) for y in yrs]
         def pg(per, t, k):
             a = per.get(t)
             return a[k]/len(a["wk"]) if a and a["wk"] else None
         def lg(per, k):
             v = [x[k]/len(x["wk"]) for x in per.values() if x["wk"]]
             return sum(v)/len(v) if v else None
+        def wavg(vals):
+            have = [(w, v) for w, v in zip(NFL_W, vals) if v is not None]
+            if not have: return None
+            tot = sum(w for w, _ in have)
+            return sum(w/tot*v for w, v in have)
         out = {}
         for k in ("td","yds","pts"):
-            c, p = pg(a1, team, k), pg(a2, team, k)
-            if c is None and p is None: raise ValueError(f"No defensive data for {team}")
-            val = c if p is None else (p if c is None else c*0.6 + p*0.4)
-            if k == "td":   # rescale so the league average equals the model's 2.20 baseline
-                lc, lp = lg(a1,k), lg(a2,k)
-                lgv = lc if lp is None else (lp if lc is None else lc*0.6 + lp*0.4)
-                val = val / lgv * 2.20
+            val = wavg([pg(a, team, k) for a in aggs])
+            if val is None: raise ValueError(f"No defensive data for {team}")
+            if k == "td":   # league average scaled to the model's 2.20 baseline
+                val = val / wavg([lg(a, k) for a in aggs]) * 2.20
             out[k] = val
-        d = {"GP": len(a1.get(team,{}).get("wk",[])) or 17, "TD_allowed": 0,
-             "TDPG": round(out["td"],2), "PTS_pg": round(out["pts"],1), "YDS_pg": round(out["yds"],0),
-             "live": True, "season": cur}
+        newest = next(y for y, a in zip(yrs, aggs) if team in a)
+        gp = len(aggs[yrs.index(newest)].get(team, {}).get("wk", [])) or 17
+        d = {"GP": gp, "TD_allowed": 0, "TDPG": round(out["td"],2),
+             "PTS_pg": round(out["pts"],1), "YDS_pg": round(out["yds"],0),
+             "live": True, "season": newest}
         cset(ck, d)
         return jsonify(d)
     except Exception as e:
