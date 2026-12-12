@@ -60,37 +60,41 @@ def mlb(path, params=None):
             if i == 2: raise
             time.sleep(0.5)
 
+_SAV = {}
+def _savant_rows(kind, season, minq):
+    k = (kind, season)
+    hit = _SAV.get(k)
+    if hit and time.time() - hit[0] < 6*3600:
+        return hit[1]
+    import csv
+    from io import StringIO
+    url = (f"https://baseballsavant.mlb.com/leaderboard/expected_statistics"
+           f"?type={kind}&year={season}&position=&team=&min={minq}&csv=true")
+    r = requests.get(url, headers=UA, timeout=20)
+    r.raise_for_status()
+    rows = {str(x.get("player_id","")).strip(): x for x in csv.DictReader(StringIO(r.text))}
+    _SAV[k] = (time.time(), rows)
+    return rows
+
 def savant_batter(pid, season):
     try:
-        import csv
-        from io import StringIO
-        url = (f"https://baseballsavant.mlb.com/leaderboard/expected_statistics"
-               f"?type=batter&year={season}&position=&team=&min=10&csv=true")
-        r = requests.get(url, headers=UA, timeout=12)
-        r.raise_for_status()
-        for row in csv.DictReader(StringIO(r.text)):
-            if str(row.get("player_id","")).strip() == str(pid):
-                b = float(row.get("barrel_batted_rate", 0))
-                h = float(row.get("hard_hit_percent", 0))
-                if b > 0:
-                    return round(b/100,4), round(h/100,4)
+        row = _savant_rows("batter", season, 10).get(str(pid))
+        if row:
+            b = float(row.get("barrel_batted_rate", 0))
+            h = float(row.get("hard_hit_percent", 0))
+            if b > 0:
+                return round(b/100,4), round(h/100,4)
     except Exception:
         pass
     return None, None
 
 def savant_pitcher(pid, season):
     try:
-        import csv
-        from io import StringIO
-        url = (f"https://baseballsavant.mlb.com/leaderboard/expected_statistics"
-               f"?type=pitcher&year={season}&position=&team=&min=5&csv=true")
-        r = requests.get(url, headers=UA, timeout=12)
-        r.raise_for_status()
-        for row in csv.DictReader(StringIO(r.text)):
-            if str(row.get("player_id","")).strip() == str(pid):
-                b = float(row.get("barrel_batted_rate", 0))
-                if b > 0:
-                    return round(b/100,4)
+        row = _savant_rows("pitcher", season, 5).get(str(pid))
+        if row:
+            b = float(row.get("barrel_batted_rate", 0))
+            if b > 0:
+                return round(b/100,4)
     except Exception:
         pass
     return None
@@ -99,7 +103,8 @@ def savant_pitcher(pid, season):
 @app.route("/health")
 def health():
     key_set = bool(os.environ.get("ANTHROPIC_API_KEY",""))
-    return jsonify({"status":"ok","season":SEASON,"anthropic_key_set": key_set})
+    return jsonify({"status":"ok","season":SEASON,"anthropic_key_set": key_set,
+                    "odds_key_set": bool(os.environ.get("ODDS_API_KEY",""))})
 
 
 @app.route("/clear-cache")
@@ -288,10 +293,6 @@ def park_factor(team):
     return jsonify({"team":t,"park_factor":PARK.get(t,1.00)})
 
 
-if __name__ == "__main__":
-    port = int(os.environ.get("PORT", 5000))
-    print(f"\n⚾  HR Backend running on port {port}\n")
-    app.run(host="0.0.0.0", port=port, debug=False)
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -942,6 +943,313 @@ def nfl_defense(team):
 def nfl_teams_list():
     return jsonify(NFL_TEAMS_MAP)
 
+
+
+# ═══════════════════════════════════════════════════════════════
+# AUTOMATIC SLATE — FanDuel odds via The Odds API (key in ODDS_API_KEY)
+# ═══════════════════════════════════════════════════════════════
+import unicodedata, re
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
+from concurrent.futures import ThreadPoolExecutor
+
+CT = ZoneInfo("America/Chicago")
+ODDS_BASE = "https://api.the-odds-api.com/v4"
+SLATE_CFG = {
+    "mlb": {"key": "baseball_mlb",         "market": "batter_home_runs"},
+    "nhl": {"key": "icehockey_nhl",        "market": "player_goal_scorer_anytime"},
+    "nfl": {"key": "americanfootball_nfl", "market": "player_anytime_td"},
+}
+_ODDS_META = {"remaining": None}
+_SLATE_CACHE = {}
+_BIG_CACHE = {}   # long-lived lookups (rosters, nhl player tables): key -> (ts, value)
+
+def _big(key, ttl, fn):
+    hit = _BIG_CACHE.get(key)
+    if hit and time.time() - hit[0] < ttl:
+        return hit[1]
+    v = fn()
+    _BIG_CACHE[key] = (time.time(), v)
+    return v
+
+def _norm(n):
+    n = unicodedata.normalize("NFKD", n or "")
+    n = "".join(c for c in n if not unicodedata.combining(c)).lower()
+    n = re.sub(r"[.'’`\-]", " ", n)
+    n = re.sub(r"[^a-z0-9 ]", "", n)
+    parts = [p for p in n.split() if p not in ("jr", "sr", "ii", "iii", "iv")]
+    return " ".join(parts)
+
+def _find_name(index, name):
+    """index: normalized name -> list of entries. Exact match, else same last name + first initial."""
+    n = _norm(name)
+    if n in index: return index[n]
+    parts = n.split()
+    if len(parts) < 2: return []
+    out = []
+    for k, v in index.items():
+        kp = k.split()
+        if len(kp) >= 2 and kp[-1] == parts[-1] and kp[0][:1] == parts[0][:1]:
+            out.extend(v)
+    return out
+
+def _odds_get(path, params):
+    key = os.environ.get("ODDS_API_KEY", "")
+    if not key:
+        raise ValueError("ODDS_API_KEY is not set. Add it in Railway → Variables.")
+    p = dict(params); p["apiKey"] = key
+    r = requests.get(ODDS_BASE + path, params=p, timeout=25)
+    if r.status_code != 200:
+        raise ValueError(f"Odds API error {r.status_code}: {r.text[:160]}")
+    rem = r.headers.get("x-requests-remaining")
+    if rem is not None: _ODDS_META["remaining"] = rem
+    return r.json()
+
+def _window(day):
+    now = datetime.now(timezone.utc)
+    start = now - timedelta(minutes=5)
+    if day == "7d": return start, now + timedelta(days=7)
+    if day == "3d": return start, now + timedelta(days=3)
+    end_ct = datetime.now(CT).replace(hour=23, minute=59, second=59, microsecond=0)
+    return start, end_ct.astimezone(timezone.utc) + timedelta(hours=3)
+
+def _fetch_props(sport, day):
+    cfg = SLATE_CFG[sport]
+    start, end = _window(day)
+    events = _odds_get(f"/sports/{cfg['key']}/events", {"dateFormat": "iso"})
+    keep = []
+    for ev in events:
+        t = datetime.fromisoformat(ev["commence_time"].replace("Z", "+00:00"))
+        if start <= t <= end: keep.append((ev, t))
+
+    def one(item):
+        ev, t = item
+        try:
+            d = _odds_get(f"/sports/{cfg['key']}/events/{ev['id']}/odds", {
+                "regions": "us", "markets": cfg["market"],
+                "bookmakers": "fanduel", "oddsFormat": "american"})
+        except Exception as e:
+            return ev, t, [], str(e)
+        best = {}
+        for bk in d.get("bookmakers", []):
+            if bk.get("key") != "fanduel": continue
+            for m in bk.get("markets", []):
+                if m.get("key") != cfg["market"]: continue
+                for o in m.get("outcomes", []):
+                    nm = (o.get("name") or "").lower()
+                    if nm not in ("over", "yes"): continue
+                    pt = o.get("point")
+                    if pt is not None and float(pt) != 0.5: continue
+                    player = o.get("description") or ""
+                    if player and o.get("price") is not None:
+                        best[player] = int(o["price"])
+        return ev, t, [{"player": p, "odds": od} for p, od in best.items()], None
+
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        return list(ex.map(one, keep))
+
+# ── MLB ──
+def _mlb_rosters(team_id):
+    def go():
+        d = mlb(f"/teams/{team_id}/roster", {"rosterType": "active"})
+        idx = {}
+        for x in d.get("roster", []):
+            p = x.get("person", {})
+            idx.setdefault(_norm(p.get("fullName", "")), []).append(
+                {"id": p.get("id"), "name": p.get("fullName"), "type": x.get("position", {}).get("type", "")})
+        return idx
+    return _big(f"roster:{team_id}", 6*3600, go)
+
+def _mlb_games(date_str):
+    def go():
+        d = mlb("/schedule", {"sportId": 1, "date": date_str, "hydrate": "probablePitcher,team"})
+        out = []
+        for dt in d.get("dates", []):
+            out.extend(dt.get("games", []))
+        return out
+    return _big(f"sched:{date_str}", 900, go)
+
+def _team_match(name, cand):
+    a, b = _norm(name), _norm(cand)
+    return a == b or a.split()[-1] == b.split()[-1]
+
+def resolve_mlb(fetched):
+    games, props, skipped = [], [], []
+    abbr_by_id = TEAM_IDS
+    for ev, t, plist, err in fetched:
+        d = t.astimezone(CT).strftime("%Y-%m-%d")
+        cands = _mlb_games(d) + _mlb_games((t.astimezone(CT) - timedelta(days=1)).strftime("%Y-%m-%d"))
+        g = None; bestdiff = None
+        for x in cands:
+            h, a = x["teams"]["home"]["team"], x["teams"]["away"]["team"]
+            if _team_match(ev["home_team"], h["name"]) and _team_match(ev["away_team"], a["name"]):
+                gd = datetime.fromisoformat(x["gameDate"].replace("Z", "+00:00"))
+                diff = abs((gd - t).total_seconds())
+                if bestdiff is None or diff < bestdiff: g, bestdiff = x, diff
+        if not g:
+            skipped.append({"player": f'{ev["away_team"]} @ {ev["home_team"]}', "reason": "game not found in MLB schedule"}); continue
+        hm, aw = g["teams"]["home"], g["teams"]["away"]
+        hab, aab = abbr_by_id.get(hm["team"]["id"], "?"), abbr_by_id.get(aw["team"]["id"], "?")
+        gi = len(games)
+        def pit(side):
+            pp = side.get("probablePitcher")
+            return {"id": pp["id"], "name": pp["fullName"]} if pp else None
+        games.append({"id": ev["id"], "label": f"{aab} @ {hab}", "time": ev["commence_time"],
+                      "home": hab, "away": aab,
+                      "starter": {"home": pit(hm), "away": pit(aw)}})
+        rost = {"home": _mlb_rosters(hm["team"]["id"]), "away": _mlb_rosters(aw["team"]["id"])}
+        for pr in plist:
+            found = None
+            for side in ("home", "away"):
+                m = [e for e in _find_name(rost[side], pr["player"]) if e["type"] != "Pitcher"]
+                if m: found = (side, m[0]); break
+            if not found:
+                skipped.append({"player": pr["player"], "reason": "not on an active roster"}); continue
+            side, ent = found
+            opp_side = "away" if side == "home" else "home"
+            props.append({"player": ent["name"], "pid": ent["id"], "odds": pr["odds"], "gid": gi,
+                          "team": hab if side == "home" else aab,
+                          "opp": aab if side == "home" else hab, "opp_side": opp_side,
+                          "park": PARK.get(hab, 1.0)})
+    return games, props, skipped
+
+# ── NHL ──
+NHL_ABBR_BY_NAME = {_norm(n): a for a, n in NHL_TEAMS.items()}
+NHL_ABBR_BY_NAME["utah hockey club"] = "UTA"; NHL_ABBR_BY_NAME["utah mammoth"] = "UTA"
+NHL_ABBR_BY_NAME["utah"] = "UTA"
+
+def _nhl_abbr(name):
+    n = _norm(name)
+    if n in NHL_ABBR_BY_NAME: return NHL_ABBR_BY_NAME[n]
+    last = n.split()[-1]
+    for k, a in NHL_ABBR_BY_NAME.items():
+        if k.split()[-1] == last: return a
+    return None
+
+def _nhl_tables():
+    def go():
+        sid = NHL_SEASON_2526
+        def pull(kind):
+            for lim in (-1, 1500):
+                try:
+                    d = nhl_get(f"https://api.nhle.com/stats/rest/en/{kind}/summary",
+                                {"limit": lim, "start": 0, "cayenneExp": f"seasonId={sid} and gameTypeId=2"})
+                    rows = d.get("data", [])
+                    if rows: return rows
+                except Exception:
+                    continue
+            return []
+        sk, gl = pull("skater"), pull("goalie")
+        sidx, gidx = {}, {}
+        for r in sk:
+            tm = (r.get("teamAbbrevs") or "").split(",")[-1].strip()
+            sidx.setdefault(_norm(r.get("skaterFullName", "")), []).append(
+                {"id": r.get("playerId"), "name": r.get("skaterFullName"), "team": tm})
+        for r in gl:
+            tm = (r.get("teamAbbrevs") or "").split(",")[-1].strip()
+            gidx.setdefault(tm, []).append(
+                {"id": r.get("playerId"), "name": r.get("goalieFullName"),
+                 "gs": int(r.get("gamesStarted") or 0), "gp": int(r.get("gamesPlayed") or 0)})
+        for tm in gidx: gidx[tm].sort(key=lambda x: (-x["gs"], -x["gp"]))
+        return sidx, gidx
+    return _big(f"nhltables:{NHL_SEASON_2526}", 3*3600, go)
+
+def resolve_nhl(fetched):
+    sidx, gidx = _nhl_tables()
+    games, props, skipped = [], [], []
+    for ev, t, plist, err in fetched:
+        h, a = _nhl_abbr(ev["home_team"]), _nhl_abbr(ev["away_team"])
+        if not h or not a:
+            skipped.append({"player": f'{ev["away_team"]} @ {ev["home_team"]}', "reason": "team not recognized"}); continue
+        def goalie(tm):
+            g = (gidx.get(tm) or [None])[0]
+            return {"id": g["id"], "name": g["name"]} if g else None
+        gi = len(games)
+        games.append({"id": ev["id"], "label": f"{a} @ {h}", "time": ev["commence_time"], "home": h, "away": a,
+                      "starter": {"home": goalie(h), "away": goalie(a)}})
+        for pr in plist:
+            m = [e for e in _find_name(sidx, pr["player"]) if e["team"] in (h, a)]
+            if not m:
+                skipped.append({"player": pr["player"], "reason": "no current-season skater stats"}); continue
+            e = m[0]
+            side = "home" if e["team"] == h else "away"
+            props.append({"player": e["name"], "pid": e["id"], "odds": pr["odds"], "gid": gi,
+                          "team": e["team"], "opp": a if side == "home" else h,
+                          "opp_side": "away" if side == "home" else "home"})
+    return games, props, skipped
+
+# ── NFL ──
+_NFLV_ABBR = {"WSH": "WAS", "LAR": "LA", "JAC": "JAX"}
+NFL_ABBR_BY_NAME = {_norm(n): _NFLV_ABBR.get(a, a) for a, n in NFL_TEAMS_MAP.items()}
+
+def _nfl_abbr(name):
+    n = _norm(name)
+    if n in NFL_ABBR_BY_NAME: return NFL_ABBR_BY_NAME[n]
+    for k, a in NFL_ABBR_BY_NAME.items():
+        if k.split()[-1] == n.split()[-1]: return a
+    return None
+
+def _nfl_players():
+    def go():
+        cur, prior, _p2 = _nfl_years()
+        idx = {}
+        for yr in (prior, cur):   # later season overwrites team
+            for r in _nfl_rows(yr):
+                if r["position"] not in ("RB", "WR", "TE", "FB"): continue
+                k = _norm(r["player_display_name"])
+                lst = idx.setdefault(k, {})
+                lst[r["player_id"]] = {"id": r["player_id"], "name": r["player_display_name"],
+                                       "pos": r["position"], "team": r["team"]}
+        return {k: list(v.values()) for k, v in idx.items()}
+    return _big("nflplayers", 3*3600, go)
+
+def resolve_nfl(fetched):
+    idx = _nfl_players()
+    games, props, skipped = [], [], []
+    for ev, t, plist, err in fetched:
+        h, a = _nfl_abbr(ev["home_team"]), _nfl_abbr(ev["away_team"])
+        if not h or not a:
+            skipped.append({"player": f'{ev["away_team"]} @ {ev["home_team"]}', "reason": "team not recognized"}); continue
+        gi = len(games)
+        games.append({"id": ev["id"], "label": f"{a} @ {h}", "time": ev["commence_time"],
+                      "home": h, "away": a, "starter": {"home": None, "away": None}})
+        for pr in plist:
+            m = [e for e in _find_name(idx, pr["player"]) if e["team"] in (h, a)]
+            if not m:
+                skipped.append({"player": pr["player"], "reason": "not an RB/WR/TE with NFL stats (QBs are skipped)"}); continue
+            e = m[0]
+            props.append({"player": e["name"], "pid": e["id"], "odds": pr["odds"], "gid": gi,
+                          "pos": e["pos"], "team": e["team"], "opp": a if e["team"] == h else h,
+                          "opp_side": "away" if e["team"] == h else "home"})
+    return games, props, skipped
+
+RESOLVERS = {"mlb": resolve_mlb, "nhl": resolve_nhl, "nfl": resolve_nfl}
+
+@app.route("/slate/<sport>")
+def slate(sport):
+    sport = sport.lower()
+    if sport not in SLATE_CFG:
+        return jsonify({"error": "sport must be mlb, nhl or nfl"}), 400
+    day = request.args.get("day", "today")
+    if day not in ("today", "3d", "7d"): day = "today"
+    ck = f"{sport}:{day}"
+    hit = _SLATE_CACHE.get(ck)
+    if hit and time.time() - hit[0] < 600 and not request.args.get("refresh"):
+        out = dict(hit[1]); out["cached"] = True
+        return jsonify(out)
+    try:
+        fetched = _fetch_props(sport, day)
+        games, props, skipped = RESOLVERS[sport](fetched)
+        for ev, t, plist, err in fetched:
+            if err: skipped.append({"player": f'{ev["away_team"]} @ {ev["home_team"]}', "reason": "odds fetch failed: " + err[:80]})
+        props.sort(key=lambda p: p["odds"])
+        out = {"sport": sport, "day": day, "games": games, "props": props, "skipped": skipped,
+               "fetched_at": datetime.now(CT).strftime("%b %d, %I:%M %p CT"),
+               "credits_remaining": _ODDS_META["remaining"], "cached": False}
+        _SLATE_CACHE[ck] = (time.time(), out)
+        return jsonify(out)
+    except Exception as e:
+        return jsonify({"error": str(e)}), 502
 
 
 if __name__ == "__main__":
