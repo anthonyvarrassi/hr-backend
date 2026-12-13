@@ -1277,8 +1277,92 @@ def slate(sport):
         return jsonify({"error": str(e)}), 502
 
 
+# ═══════════════════════════════════════════════════════════════
+# RESULT SETTLEMENT for the Tracker (did the player score?)
+# ═══════════════════════════════════════════════════════════════
+import datetime as _dtm
+_MIN_AGE_H  = {"mlb": 4.0, "nhl": 3.3, "nfl": 3.5}   # a "loss" is only called this long after the start
+_VOID_AGE_H = 18.0                                     # no stats this long after the game → void (didn't play)
+
+def _nfl_week_for(date_str):
+    d = _dtm.date.fromisoformat(date_str)
+    season = d.year if d.month >= 8 else d.year - 1
+    sep1 = _dtm.date(season, 9, 1)
+    labor = sep1 + _dtm.timedelta(days=(0 - sep1.weekday()) % 7)      # first Monday of September
+    week1_thu = labor + _dtm.timedelta(days=3)
+    return season, (d - week1_thu).days // 7 + 1
+
+def _hit_mlb(pid, date):
+    d = mlb(f"/people/{pid}/stats", {"stats": "gameLog", "group": "hitting", "season": date[:4]})
+    sp = [x for st in d.get("stats", []) for x in st.get("splits", []) if x.get("date") == date]
+    if not sp: return None
+    hr = sum(int(x.get("stat", {}).get("homeRuns", 0) or 0) for x in sp)
+    return hr, f"{hr} HR"
+
+def _hit_nhl(pid, date):
+    rows = []
+    try:
+        d = nhl_get("https://api.nhle.com/stats/rest/en/skater/summary", {
+            "isAggregate": "false", "isGame": "true", "limit": -1,
+            "cayenneExp": f'playerId={pid} and gameDate>="{date}" and gameDate<="{date} 23:59:59" and gameTypeId=2'})
+        rows = d.get("data", [])
+    except Exception:
+        rows = []
+    if rows:
+        g = sum(int(r.get("goals", 0) or 0) for r in rows)
+        return g, f"{g} G"
+    try:   # fallback source
+        y = int(date[:4]); mo = int(date[5:7])
+        sid = (y if mo >= 10 else y - 1) * 10000 + ((y if mo >= 10 else y - 1) + 1)
+        d = nhl_get(f"https://api-web.nhle.com/v1/player/{pid}/game-log/{sid}/2")
+        gl = [x for x in d.get("gameLog", []) if x.get("gameDate") == date]
+        if gl:
+            g = sum(int(x.get("goals", 0) or 0) for x in gl)
+            return g, f"{g} G"
+    except Exception:
+        pass
+    return None
+
+def _hit_nfl(pid, date):
+    season, week = _nfl_week_for(date)
+    rows = [r for r in _nfl_rows(season) if r["player_id"] == pid and r["week"] == str(week)]
+    if not rows: return None
+    td = sum(_f(r["rushing_tds"]) + _f(r["receiving_tds"]) for r in rows)
+    return td, f"{int(td)} TD"
+
+def _settle_one(it):
+    sport, pid, date = it.get("sport"), it.get("pid"), it.get("date")
+    try:
+        t = datetime.fromisoformat(it["time"].replace("Z", "+00:00"))
+        age_h = (datetime.now(timezone.utc) - t).total_seconds() / 3600
+        if age_h < 0: return {"status": "pending", "detail": "game hasn't started"}
+        fn = {"mlb": _hit_mlb, "nhl": _hit_nhl, "nfl": _hit_nfl}[sport]
+        r = fn(pid, date)
+        if r is None and sport == "nfl" and age_h < 36:
+            _NFL_CACHE.pop(_get_nfl_season(), None); _NFL_CACHE.pop(_get_nfl_season() - 1, None)
+        if r is not None:
+            n, detail = r
+            if n > 0: return {"status": "win", "detail": detail}
+            if age_h >= _MIN_AGE_H[sport]: return {"status": "loss", "detail": detail}
+            return {"status": "pending", "detail": "game in progress"}
+        if age_h >= (_VOID_AGE_H if sport != "nfl" else 40):
+            return {"status": "void", "detail": "no stats found — likely didn't play"}
+        return {"status": "pending", "detail": "waiting for stats"}
+    except Exception as e:
+        return {"status": "pending", "detail": "lookup failed: " + str(e)[:60]}
+
+@app.route("/results", methods=["POST"])
+def results():
+    items = (request.get_json(silent=True) or {}).get("items", [])[:150]
+    if _NFL_CACHE:   # fresh NFL feed for settlement
+        for k in list(_NFL_CACHE):
+            if time.time() - _NFL_CACHE[k][0] > 900: _NFL_CACHE.pop(k, None)
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        out = list(ex.map(_settle_one, items))
+    return jsonify({"results": {it["id"]: r for it, r in zip(items, out)}})
+
+
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))
     print(f"\n⚾  HR Backend running on port {port}\n")
     app.run(host="0.0.0.0", port=port, debug=False)
-    
