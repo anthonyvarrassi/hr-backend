@@ -1126,36 +1126,61 @@ def _nhl_abbr(name):
         if k.split()[-1] == last: return a
     return None
 
+def _nhl_pull(kind, sid):
+    """All players for a season from the NHL Stats API. Tries one big request, then pages."""
+    exp = f"seasonId={sid} and gameTypeId=2"
+    url = f"https://api.nhle.com/stats/rest/en/{kind}/summary"
+    try:
+        rows = nhl_get(url, {"limit": -1, "start": 0, "cayenneExp": exp}).get("data", [])
+    except Exception:
+        rows = []
+    if len(rows) >= (400 if kind == "skater" else 50):
+        return rows
+    rows, start = [], 0
+    for _ in range(20):
+        try:
+            chunk = nhl_get(url, {"limit": 100, "start": start, "cayenneExp": exp}).get("data", [])
+        except Exception:
+            break
+        if not chunk: break
+        rows.extend(chunk); start += 100
+        if len(chunk) < 100: break
+    return rows
+
 def _nhl_tables():
-    def go():
-        sid = NHL_SEASON_2526
-        def pull(kind):
-            for lim in (-1, 1500):
-                try:
-                    d = nhl_get(f"https://api.nhle.com/stats/rest/en/{kind}/summary",
-                                {"limit": lim, "start": 0, "cayenneExp": f"seasonId={sid} and gameTypeId=2"})
-                    rows = d.get("data", [])
-                    if rows: return rows
-                except Exception:
-                    continue
-            return []
-        sk, gl = pull("skater"), pull("goalie")
-        sidx, gidx = {}, {}
-        for r in sk:
-            tm = (r.get("teamAbbrevs") or "").split(",")[-1].strip()
-            sidx.setdefault(_norm(r.get("skaterFullName", "")), []).append(
-                {"id": r.get("playerId"), "name": r.get("skaterFullName"), "team": tm})
-        for r in gl:
-            tm = (r.get("teamAbbrevs") or "").split(",")[-1].strip()
-            gidx.setdefault(tm, []).append(
-                {"id": r.get("playerId"), "name": r.get("goalieFullName"),
-                 "gs": int(r.get("gamesStarted") or 0), "gp": int(r.get("gamesPlayed") or 0)})
-        for tm in gidx: gidx[tm].sort(key=lambda x: (-x["gs"], -x["gp"]))
-        return sidx, gidx
-    return _big(f"nhltables:{NHL_SEASON_2526}", 3*3600, go)
+    hit = _BIG_CACHE.get("nhltables")
+    if hit and time.time() - hit[0] < 3*3600 and hit[1][0]:
+        return hit[1]
+    sid = NHL_SEASON_2526
+    sk, gl = _nhl_pull("skater", sid), _nhl_pull("goalie", sid)
+    sidx, gidx = {}, {}
+    for r in sk:
+        tm = (r.get("teamAbbrevs") or "").split(",")[-1].strip()
+        sidx.setdefault(_norm(r.get("skaterFullName", "")), []).append(
+            {"id": r.get("playerId"), "name": r.get("skaterFullName"), "team": tm})
+    for r in gl:
+        tm = (r.get("teamAbbrevs") or "").split(",")[-1].strip()
+        gidx.setdefault(tm, []).append(
+            {"id": r.get("playerId"), "name": r.get("goalieFullName"),
+             "gs": int(r.get("gamesStarted") or 0), "gp": int(r.get("gamesPlayed") or 0)})
+    for tm in gidx: gidx[tm].sort(key=lambda x: (-x["gs"], -x["gp"]))
+    val = (sidx, gidx, len(sk), len(gl))
+    if sk:   # never keep an empty table around
+        _BIG_CACHE["nhltables"] = (time.time(), val)
+    return val
+
+@app.route("/slate/debug/nhl")
+def slate_debug_nhl():
+    try:
+        sidx, gidx, nsk, ngl = _nhl_tables()
+        sample = [v[0] for v in list(sidx.values())[:3]]
+        return jsonify({"season_id": NHL_SEASON_2526, "skaters_loaded": nsk, "goalies_loaded": ngl,
+                        "teams_with_goalies": sorted(gidx.keys()), "sample_skaters": sample})
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
 
 def resolve_nhl(fetched):
-    sidx, gidx = _nhl_tables()
+    sidx, gidx, _nsk, _ngl = _nhl_tables()
     games, props, skipped = [], [], []
     for ev, t, plist, err in fetched:
         h, a = _nhl_abbr(ev["home_team"]), _nhl_abbr(ev["away_team"])
@@ -1170,7 +1195,7 @@ def resolve_nhl(fetched):
         for pr in plist:
             m = [e for e in _find_name(sidx, pr["player"]) if e["team"] in (h, a)]
             if not m:
-                skipped.append({"player": pr["player"], "reason": "no current-season skater stats"}); continue
+                skipped.append({"player": pr["player"], "reason": f"no 2026-27 skater stats found ({_nsk} skaters loaded)"}); continue
             e = m[0]
             side = "home" if e["team"] == h else "away"
             props.append({"player": e["name"], "pid": e["id"], "odds": pr["odds"], "gid": gi,
@@ -1256,3 +1281,4 @@ if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))
     print(f"\n⚾  HR Backend running on port {port}\n")
     app.run(host="0.0.0.0", port=port, debug=False)
+    
