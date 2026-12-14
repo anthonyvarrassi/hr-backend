@@ -100,11 +100,63 @@ def savant_pitcher(pid, season):
     return None
 
 
+
+# ── Public track record (pushed from the owner's Tracker, shown on the homepage) ──
+_REC_FILE = os.path.join(os.environ.get("TMPDIR", "/tmp"), "be_record.json")
+_REC = {}
+
+def _rec_load():
+    global _REC
+    if _REC:
+        return _REC
+    try:
+        with open(_REC_FILE) as f:
+            _REC = json.load(f)
+    except Exception:
+        _REC = {}
+    return _REC
+
+def _rec_num(v, lo=-1e6, hi=1e6):
+    v = float(v)
+    if v != v or v < lo or v > hi:
+        raise ValueError("bad number")
+    return v
+
+@app.route("/record", methods=["GET", "POST"])
+def record():
+    global _REC
+    if request.method == "GET":
+        r = _rec_load()
+        return jsonify(r if r else {"set": False})
+    key = os.environ.get("RECORD_KEY", "")
+    if not key or request.headers.get("X-Record-Key", "") != key:
+        return jsonify({"error": "forbidden"}), 403
+    try:
+        b = request.get_json(force=True) or {}
+        out = {"set": True, "updated": int(time.time()), "all": {}, "by": {}}
+        def one(d):
+            return {"w": int(_rec_num(d.get("w", 0), 0, 1e6)), "l": int(_rec_num(d.get("l", 0), 0, 1e6)),
+                    "net": round(_rec_num(d.get("net", 0)), 2), "staked": round(_rec_num(d.get("staked", 0), 0), 2)}
+        out["all"] = one(b.get("all", {}))
+        for sp in ("mlb", "nhl", "nfl"):
+            if isinstance(b.get("by", {}).get(sp), dict):
+                out["by"][sp] = one(b["by"][sp])
+    except Exception:
+        return jsonify({"error": "bad payload"}), 400
+    _REC = out
+    try:
+        with open(_REC_FILE, "w") as f:
+            json.dump(out, f)
+    except Exception:
+        pass
+    return jsonify({"ok": True})
+
 @app.route("/health")
 def health():
     key_set = bool(os.environ.get("ANTHROPIC_API_KEY",""))
     return jsonify({"status":"ok","season":SEASON,"anthropic_key_set": key_set,
-                    "odds_key_set": bool(os.environ.get("ODDS_API_KEY",""))})
+                    "odds_key_set": bool(os.environ.get("ODDS_API_KEY","")),
+                    "record_key_set": bool(os.environ.get("RECORD_KEY",""))})
 
 
 @app.route("/clear-cache")
