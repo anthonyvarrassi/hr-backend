@@ -1184,27 +1184,61 @@ def _nhl_pull(kind, sid):
     url = f"https://api.nhle.com/stats/rest/en/{kind}/summary"
     try:
         rows = nhl_get(url, {"limit": -1, "start": 0, "cayenneExp": exp}).get("data", [])
-    except Exception:
-        rows = []
+    except Exception as e:
+        rows = []; _NHL_ERR["msg"] = f"stats API: {str(e)[:110]}"
     if len(rows) >= (400 if kind == "skater" else 50):
         return rows
     rows, start = [], 0
     for _ in range(20):
         try:
             chunk = nhl_get(url, {"limit": 100, "start": start, "cayenneExp": exp}).get("data", [])
-        except Exception:
+        except Exception as e:
+            _NHL_ERR["msg"] = f"stats API: {str(e)[:110]}"
             break
         if not chunk: break
         rows.extend(chunk); start += 100
         if len(chunk) < 100: break
     return rows
 
+_NHL_ERR = {"msg": ""}
+_NHL_LAST_GOOD = {"val": None, "t": 0, "src": ""}
+
+def _nm(o, k):
+    v = o.get(k)
+    return (v.get("default", "") if isinstance(v, dict) else (v or "")).strip()
+
+def _nhl_tables_from_clubs():
+    """Backup source: each team's current roster stats from api-web.nhle.com (a different host than the stats API)."""
+    from concurrent.futures import ThreadPoolExecutor
+    def one(tm):
+        try: return tm, nhl_get(f"{NHL}/club-stats/{tm}/now")
+        except Exception as e:
+            _NHL_ERR["msg"] = f"club-stats {tm}: {str(e)[:90]}"; return tm, None
+    with ThreadPoolExecutor(8) as ex:
+        res = list(ex.map(one, list(NHL_TEAMS.keys())))
+    sidx, gidx, nsk, ngl = {}, {}, 0, 0
+    for tm, d in res:
+        if not d: continue
+        for x in d.get("skaters", []):
+            name = (_nm(x, "firstName") + " " + _nm(x, "lastName")).strip()
+            if not name or not x.get("playerId"): continue
+            sidx.setdefault(_norm(name), []).append({"id": x["playerId"], "name": name, "team": tm}); nsk += 1
+        for x in d.get("goalies", []):
+            name = (_nm(x, "firstName") + " " + _nm(x, "lastName")).strip()
+            if not name or not x.get("playerId"): continue
+            gp = int(x.get("gamesPlayed") or 0)
+            gidx.setdefault(tm, []).append({"id": x["playerId"], "name": name, "gs": int(x.get("gamesStarted") or gp), "gp": gp}); ngl += 1
+    for tm in gidx: gidx[tm].sort(key=lambda g: (-g["gs"], -g["gp"]))
+    return sidx, gidx, nsk, ngl
+
 def _nhl_tables():
     hit = _BIG_CACHE.get("nhltables")
     if hit and time.time() - hit[0] < 3*3600 and hit[1][0]:
         return hit[1]
     sid = NHL_SEASON_2526
+    _NHL_ERR["msg"] = ""
     sk, gl = _nhl_pull("skater", sid), _nhl_pull("goalie", sid)
+    src = "stats API"
     sidx, gidx = {}, {}
     for r in sk:
         tm = (r.get("teamAbbrevs") or "").split(",")[-1].strip()
@@ -1217,8 +1251,17 @@ def _nhl_tables():
              "gs": int(r.get("gamesStarted") or 0), "gp": int(r.get("gamesPlayed") or 0)})
     for tm in gidx: gidx[tm].sort(key=lambda x: (-x["gs"], -x["gp"]))
     val = (sidx, gidx, len(sk), len(gl))
-    if sk:   # never keep an empty table around
+    if not sk:                                   # main source came back empty -> try the backup source
+        try:
+            v2 = _nhl_tables_from_clubs()
+            if v2[2]: val, src = v2, "team rosters"
+        except Exception as e:
+            _NHL_ERR["msg"] = f"club-stats: {str(e)[:100]}"
+    if val[2]:                                   # good table: remember it
         _BIG_CACHE["nhltables"] = (time.time(), val)
+        _NHL_LAST_GOOD.update(val=val, t=time.time(), src=src)
+    elif _NHL_LAST_GOOD["val"]:                  # nothing now: reuse the last good table rather than skipping everyone
+        return _NHL_LAST_GOOD["val"]
     return val
 
 @app.route("/slate/debug/nhl")
@@ -1227,6 +1270,7 @@ def slate_debug_nhl():
         sidx, gidx, nsk, ngl = _nhl_tables()
         sample = [v[0] for v in list(sidx.values())[:3]]
         return jsonify({"season_id": NHL_SEASON_2526, "skaters_loaded": nsk, "goalies_loaded": ngl,
+                        "source": _NHL_LAST_GOOD["src"], "last_error": _NHL_ERR["msg"],
                         "teams_with_goalies": sorted(gidx.keys()), "sample_skaters": sample})
     except Exception as e:
         return jsonify({"error": str(e)}), 500
@@ -1247,7 +1291,7 @@ def resolve_nhl(fetched):
         for pr in plist:
             m = [e for e in _find_name(sidx, pr["player"]) if e["team"] in (h, a)]
             if not m:
-                skipped.append({"player": pr["player"], "reason": f"no 2026-27 skater stats found ({_nsk} skaters loaded)"}); continue
+                skipped.append({"player": pr["player"], "reason": f"no {_nhl_label(NHL_SEASON_2526)} skater stats found ({_nsk} skaters loaded)" + (f" · {_NHL_ERR['msg']}" if (not _nsk and _NHL_ERR["msg"]) else "")}); continue
             e = m[0]
             side = "home" if e["team"] == h else "away"
             props.append({"player": e["name"], "pid": e["id"], "odds": pr["odds"], "gid": gi,
