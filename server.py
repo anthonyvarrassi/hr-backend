@@ -398,7 +398,8 @@ def nhl_get(url, params=None):
             r.raise_for_status()
             return r.json()
         except Exception as e:
-            if i == 2: raise
+            resp = getattr(e, "response", None)
+            if i == 2 or (resp is not None and 400 <= resp.status_code < 500): raise
             time.sleep(0.5)
 
 
@@ -485,6 +486,55 @@ def _nhl_blend(seasons, keys):
         out[k] = sum(w/tot * (x[k]/x["gp"]) for w, x in have) * main["gp"]
     return out
 
+_REST_DOWN = {"until": 0}
+
+def nhl_rest(url, params):
+    """NHL stats-REST call with one short attempt; if it fails, pause it for 5 min so the app uses the other NHL site."""
+    if time.time() < _REST_DOWN["until"]:
+        raise RuntimeError("stats API paused")
+    try:
+        r = requests.get(url, params=params, headers=UA, timeout=6)
+        r.raise_for_status()
+        return r.json()
+    except Exception as e:
+        _REST_DOWN["until"] = time.time() + 300
+        _NHL_ERR["msg"] = f"stats API: {str(e)[:110]}"
+        raise
+
+def _toi_sec(t):
+    try:
+        parts = [int(x) for x in str(t or "0:00").split(":")]
+        return parts[0]*3600 + parts[1]*60 + parts[2] if len(parts) == 3 else parts[0]*60 + parts[1]
+    except Exception:
+        return 0
+
+def _gamelog(pid, sid):
+    try:
+        return nhl_get(f"{NHL}/player/{pid}/game-log/{sid}/2").get("gameLog", []) or []
+    except Exception:
+        return []
+
+def _skater_season_gl(pid, sid):
+    gl = _gamelog(pid, sid)
+    if not gl: return None
+    n = len(gl); a = lambda k: sum(int(x.get(k, 0) or 0) for x in gl)
+    avg = sum(_toi_sec(x.get("toi")) for x in gl) // n
+    return {"gp": n, "goals": a("goals"), "assists": a("assists"), "shots": a("shots"),
+            "ppg": a("powerPlayGoals"), "ppp": a("powerPlayPoints"),
+            "toi": f"{avg // 60}:{avg % 60:02d}", "plus_m": a("plusMinus")}
+
+def _goalie_season_gl(pid, sid):
+    gl = [x for x in _gamelog(pid, sid) if _toi_sec(x.get("toi")) > 0]
+    if not gl: return None
+    a = lambda k: sum(int(x.get(k, 0) or 0) for x in gl)
+    sa, ga = a("shotsAgainst"), a("goalsAgainst")
+    mins = sum(_toi_sec(x.get("toi")) for x in gl) / 60.0
+    return {"gp": len(gl), "wins": sum(1 for x in gl if str(x.get("decision", "")).upper() == "W"),
+            "gaa": round(ga * 60.0 / mins, 3) if mins else 0.0,
+            "sv": round((sa - ga) / sa, 4) if sa else 0.0,
+            "sa": sa, "ga": ga,
+            "so": sum(1 for x in gl if int(x.get("goalsAgainst", 0) or 0) == 0 and _toi_sec(x.get("toi")) >= 3540)}
+
 def get_skater_stats(pid, season=None):
     """Skater stats from the NHL Stats API: current season + two prior seasons, weighted 50/30/20."""
     ck = f"nhl_skater_blend3:{pid}:{NHL_SEASON_2526}"
@@ -494,20 +544,21 @@ def get_skater_stats(pid, season=None):
 
     def fetch_season(sid):
         try:
-            data = nhl_get("https://api.nhle.com/stats/rest/en/skater/summary", {
+            data = nhl_rest("https://api.nhle.com/stats/rest/en/skater/summary", {
                 "limit": 1, "start": 0,
                 "cayenneExp": f"playerId={pid} and seasonId={sid} and gameTypeId=2"})
             rows = data.get("data", [])
-            if not rows: return None
-            s = rows[0]
-            gp = int(s.get("gamesPlayed", 0))
-            if gp == 0: return None
-            return {"gp": gp, "goals": int(s.get("goals", 0)), "assists": int(s.get("assists", 0)),
-                    "shots": int(s.get("shots", 0)), "ppg": int(s.get("ppGoals", 0)),
-                    "ppp": int(s.get("ppPoints", 0)), "toi": s.get("timeOnIcePerGame", "0:00"),
-                    "plus_m": int(s.get("plusMinus", 0))}
+            if rows:
+                s = rows[0]
+                gp = int(s.get("gamesPlayed", 0))
+                if gp > 0:
+                    return {"gp": gp, "goals": int(s.get("goals", 0)), "assists": int(s.get("assists", 0)),
+                            "shots": int(s.get("shots", 0)), "ppg": int(s.get("ppGoals", 0)),
+                            "ppp": int(s.get("ppPoints", 0)), "toi": s.get("timeOnIcePerGame", "0:00"),
+                            "plus_m": int(s.get("plusMinus", 0))}
         except Exception:
-            return None
+            pass
+        return _skater_season_gl(pid, sid)       # backup: the NHL game log
 
     ss = [fetch_season(i) for i in ids]
     if not any(ss):
@@ -543,21 +594,22 @@ def get_goalie_stats(pid, season=None):
 
     def fetch_goalie_season(sid):
         try:
-            data = nhl_get("https://api.nhle.com/stats/rest/en/goalie/summary", {
+            data = nhl_rest("https://api.nhle.com/stats/rest/en/goalie/summary", {
                 "limit": 1, "start": 0,
                 "cayenneExp": f"playerId={pid} and seasonId={sid} and gameTypeId=2"})
             rows = data.get("data", [])
-            if not rows: return None
-            s = rows[0]
-            gp = int(s.get("gamesPlayed", 0))
-            if gp == 0: return None
-            return {"gp": gp, "wins": int(s.get("wins", 0)),
-                    "gaa": float(s.get("goalsAgainstAverage", 0) or 0),
-                    "sv": float(s.get("savePct", 0) or 0),
-                    "sa": int(s.get("shotsAgainst", 0)), "ga": int(s.get("goalsAgainst", 0)),
-                    "so": int(s.get("shutouts", 0))}
+            if rows:
+                s = rows[0]
+                gp = int(s.get("gamesPlayed", 0))
+                if gp > 0:
+                    return {"gp": gp, "wins": int(s.get("wins", 0)),
+                            "gaa": float(s.get("goalsAgainstAverage", 0) or 0),
+                            "sv": float(s.get("savePct", 0) or 0),
+                            "sa": int(s.get("shotsAgainst", 0)), "ga": int(s.get("goalsAgainst", 0)),
+                            "so": int(s.get("shutouts", 0))}
         except Exception:
-            return None
+            pass
+        return _goalie_season_gl(pid, sid)       # backup: the NHL game log
 
     ss = [fetch_goalie_season(i) for i in ids]
     if not any(ss):
@@ -1398,7 +1450,7 @@ def _hit_mlb(pid, date):
 def _hit_nhl(pid, date):
     rows = []
     try:
-        d = nhl_get("https://api.nhle.com/stats/rest/en/skater/summary", {
+        d = nhl_rest("https://api.nhle.com/stats/rest/en/skater/summary", {
             "isAggregate": "false", "isGame": "true", "limit": -1,
             "cayenneExp": f'playerId={pid} and gameDate>="{date}" and gameDate<="{date} 23:59:59" and gameTypeId=2'})
         rows = d.get("data", [])
