@@ -412,6 +412,32 @@ def get_nhl_season():
         return NHL_SEASON_2526
 
 
+def _search_tables(name):
+    """Find players by name in the roster tables the slate already loaded (works even when the NHL stats site is down)."""
+    try:
+        sidx, gidx, _a, _b = _nhl_tables()
+    except Exception:
+        return []
+    q = _norm(name); parts = q.split()
+    if not parts: return []
+    def hit(n):
+        np_ = n.split()
+        if n == q: return 0
+        if len(parts) == 1: return 1 if np_ and np_[-1] == parts[0] else (2 if parts[0] in n else None)
+        if np_ and np_[-1] == parts[-1] and np_[0][:1] == parts[0][:1]: return 1
+        return 2 if q in n else None
+    found = []
+    for tm, gl in gidx.items():
+        for g in gl:
+            h = hit(_norm(g["name"]))
+            if h is not None: found.append((h, -g.get("gs", 0), {"id": g["id"], "name": g["name"], "position": "G", "team": tm}))
+    for k, v in sidx.items():
+        h = hit(k)
+        if h is not None:
+            for e in v: found.append((h, 0, {"id": e["id"], "name": e["name"], "position": "", "team": e["team"]}))
+    found.sort(key=lambda x: (x[0], x[1]))
+    return [f[2] for f in found[:8]]
+
 def search_nhl_player(name):
     """Search NHL Stats API for a player by name."""
     ck = f"nhl_search:{name.lower()}"
@@ -697,7 +723,7 @@ def nhl_search():
     if not name:
         return jsonify({"error": "name required"}), 400
     try:
-        results = search_nhl_player(name)
+        results = _search_tables(name) or search_nhl_player(name)
         return jsonify({"results": results})
     except Exception as e:
         return jsonify({"error": str(e)}), 404
