@@ -1215,7 +1215,7 @@ def _nhl_tables_from_clubs():
         except Exception as e:
             _NHL_ERR["msg"] = f"club-stats {tm}: {str(e)[:90]}"; return tm, None
     with ThreadPoolExecutor(8) as ex:
-        res = list(ex.map(one, list(NHL_TEAMS.keys())))
+        res = list(ex.map(one, ["UTA" if t == "ARI" else t for t in NHL_TEAMS.keys()]))   # Utah is UTA on the NHL site
     sidx, gidx, nsk, ngl = {}, {}, 0, 0
     for tm, d in res:
         if not d: continue
